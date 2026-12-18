@@ -1,0 +1,52 @@
+From 3c5e64be6e79693693241fe4face80917cefbd09 Mon Sep 17 00:00:00 2001
+From: Kamigura <patches@example.invalid>
+Date: Fri, 18 Dec 2026 10:10:03 +0000
+Subject: [PATCH 2/2] Keep the chapter cache when an image request is aborted
+
+GetImage in the reader and OPDS controllers deleted the chapter's cache on any
+exception, including the OperationCanceledException raised when the client
+aborts the request. Readers prefetch and cancel image requests routinely, so the
+cache could be deleted while the same reader's other requests were still
+indexing it, and those requests then served the wrong page.
+
+An aborted request is not a broken cache, so only clean up for real failures.
+
+Side effect: the cancellation now propagates instead of being swallowed by the
+cleanup, so a request the client has already abandoned can show up in the log
+as an error with a 500 response. Nobody receives that response.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Kavita.Server/Controllers/OPDSController.cs   | 3 ++-
+ Kavita.Server/Controllers/ReaderController.cs | 4 +++-
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/Kavita.Server/Controllers/OPDSController.cs b/Kavita.Server/Controllers/OPDSController.cs
+index ddd37c3b9..1ecbff13d 100644
+--- a/Kavita.Server/Controllers/OPDSController.cs
++++ b/Kavita.Server/Controllers/OPDSController.cs
+@@ -724,7 +724,8 @@ public class OpdsController(
+ 
+             return CachedContent(content, MimeTypeMap.GetMimeType(format));
+         }
+-        catch (Exception)
++        // See ReaderController.GetImage: an aborted request must not delete the chapter cache.
++        catch (Exception ex) when (ex is not OperationCanceledException)
+         {
+             cacheService.CleanupChapters([chapterId]);
+             throw;
+diff --git a/Kavita.Server/Controllers/ReaderController.cs b/Kavita.Server/Controllers/ReaderController.cs
+index 2823d3f08..9572f4c65 100644
+--- a/Kavita.Server/Controllers/ReaderController.cs
++++ b/Kavita.Server/Controllers/ReaderController.cs
+@@ -102,7 +102,9 @@ public class ReaderController(ICacheService cacheService,
+             var path = cacheService.GetCachedPagePath(chapter.Id, page);
+             return CachedFile(path, maxAge: TimeSpan.FromHours(1).Seconds);
+         }
+-        catch (Exception)
++        // A client aborting the request is not a broken cache. Deleting it here would race with the
++        // reader's other in-flight requests, which then index a half-deleted folder and serve wrong pages.
++        catch (Exception ex) when (ex is not OperationCanceledException)
+         {
+             cacheService.CleanupChapters([chapterId]);
+             throw;

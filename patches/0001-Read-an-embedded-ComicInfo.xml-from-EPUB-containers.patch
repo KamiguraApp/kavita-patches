@@ -1,0 +1,253 @@
+From b2acd82bc8e7c6dff6dfc5db3331d8a6f260cadf Mon Sep 17 00:00:00 2001
+From: Kamigura <patches@example.invalid>
+Date: Fri, 18 Dec 2026 10:10:03 +0000
+Subject: [PATCH 1/2] Read an embedded ComicInfo.xml from EPUB containers
+
+An EPUB's OPF has no way to express Tags, Imprint, AgeRating, Characters and
+several other ComicInfo fields, so a library that mixes comic archives with
+EPUBs cannot be browsed by them.
+
+When an EPUB carries a ComicInfo.xml anywhere in its container, read it and let
+every field it sets override the value built from the OPF. Fields it leaves
+empty keep the OPF's value, and an EPUB without one behaves exactly as before.
+A ComicInfo.xml that cannot be read is logged as a warning and ignored.
+
+The override runs before ApplySeriesFallbacks. Keep it there: moved after, the
+fallbacks would read the publisher's dc:title instead of the embedded Title.
+Publishers often number that title, so books would gain a Volume their
+ComicInfo deliberately leaves empty, and a series can split.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Kavita.Services.Tests/EpubComicInfoTests.cs   | 102 ++++++++++++++++++
+ Kavita.Services/BookService.cs                |  16 +++
+ .../Helpers/EpubComicInfoReader.cs            |  77 +++++++++++++
+ 3 files changed, 195 insertions(+)
+ create mode 100644 Kavita.Services.Tests/EpubComicInfoTests.cs
+ create mode 100644 Kavita.Services/Helpers/EpubComicInfoReader.cs
+
+diff --git a/Kavita.Services.Tests/EpubComicInfoTests.cs b/Kavita.Services.Tests/EpubComicInfoTests.cs
+new file mode 100644
+index 000000000..a06a1d943
+--- /dev/null
++++ b/Kavita.Services.Tests/EpubComicInfoTests.cs
+@@ -0,0 +1,102 @@
++using System.IO.Abstractions;
++using System.IO.Compression;
++using Kavita.API.Database;
++using Kavita.API.Services;
++using Microsoft.Extensions.Logging;
++using NSubstitute;
++
++namespace Kavita.Services.Tests;
++
++public class EpubComicInfoTests
++{
++    private readonly IBookService _bookService;
++
++    public EpubComicInfoTests()
++    {
++        var directoryService = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), new FileSystem());
++        _bookService = new BookService(Substitute.For<ILogger<BookService>>(), directoryService,
++            Substitute.For<IMediaErrorService>(), Substitute.For<IUnitOfWork>());
++    }
++
++    private static string SourceEpub => Path.Join(Directory.GetCurrentDirectory(),
++        "../../../Test Data/BookService",
++        "The Golden Harpoon; Or, Lost Among the Floes A Story of the Whaling Grounds.epub");
++
++    private static string EpubWithComicInfo(string comicInfoXml)
++    {
++        var copy = Path.Join(Path.GetTempPath(), $"kavita-epub-{Guid.NewGuid():N}.epub");
++        File.Copy(SourceEpub, copy, true);
++
++        using var archive = ZipFile.Open(copy, ZipArchiveMode.Update);
++        using var writer = new StreamWriter(archive.CreateEntry("ComicInfo.xml").Open());
++        writer.Write(comicInfoXml);
++
++        return copy;
++    }
++
++    [Fact]
++    public void EmbeddedComicInfoSuppliesWhatTheOpfCannotExpress()
++    {
++        var epub = EpubWithComicInfo("""
++            <?xml version="1.0" encoding="utf-8"?>
++            <ComicInfo>
++              <Tags>whaling,arctic</Tags>
++              <Imprint>Some Imprint</Imprint>
++              <AgeRating>Teen</AgeRating>
++              <Characters>A Harpooner</Characters>
++            </ComicInfo>
++            """);
++
++        try
++        {
++            var info = _bookService.GetComicInfo(epub, out _);
++
++            Assert.NotNull(info);
++            Assert.Equal("whaling,arctic", info.Tags);
++            Assert.Equal("Some Imprint", info.Imprint);
++            Assert.Equal("A Harpooner", info.Characters);
++            // Fields the ComicInfo leaves out keep what the OPF supplied.
++            Assert.Equal("Book Description", info.Summary);
++        }
++        finally
++        {
++            File.Delete(epub);
++        }
++    }
++
++    [Fact]
++    public void EmbeddedComicInfoWinsOverTheOpfWhereItCarriesAValue()
++    {
++        var epub = EpubWithComicInfo("""
++            <?xml version="1.0" encoding="utf-8"?>
++            <ComicInfo>
++              <Series>Embedded Series</Series>
++              <Volume>3</Volume>
++            </ComicInfo>
++            """);
++
++        try
++        {
++            var info = _bookService.GetComicInfo(epub, out _);
++
++            Assert.NotNull(info);
++            Assert.Equal("Embedded Series", info.Series);
++            Assert.Equal("3", info.Volume);
++        }
++        finally
++        {
++            File.Delete(epub);
++        }
++    }
++
++    [Fact]
++    public void AnEpubWithoutComicInfoIsUnchanged()
++    {
++        var info = _bookService.GetComicInfo(SourceEpub, out _);
++
++        Assert.NotNull(info);
++        Assert.Equal("Book Description", info.Summary);
++        Assert.True(string.IsNullOrEmpty(info.Tags));
++        Assert.True(string.IsNullOrEmpty(info.Imprint));
++    }
++}
+diff --git a/Kavita.Services/BookService.cs b/Kavita.Services/BookService.cs
+index 28e2f4b87..aac5384e0 100644
+--- a/Kavita.Services/BookService.cs
++++ b/Kavita.Services/BookService.cs
+@@ -564,6 +564,9 @@ public partial class BookService(
+             ApplyIdentifiers(epubBook, info, filePath);
+             ApplyMetadataItems(epubBook, info, out var refinedCreatorIds);
+             ApplyCreators(epubBook, info, refinedCreatorIds);
++            // The OPF cannot express Tags, Imprint, AgeRating and friends, so an embedded
++            // ComicInfo.xml fills them in and wins wherever it carries a value.
++            ReadEmbeddedComicInfo(filePath).ApplyOver(info);
+             ApplySeriesFallbacks(info, filePath);
+ 
+             return info;
+@@ -574,6 +577,19 @@ public partial class BookService(
+         }
+     }
+ 
++    private ComicInfo? ReadEmbeddedComicInfo(string filePath)
++    {
++        try
++        {
++            return EpubComicInfoReader.Read(filePath);
++        }
++        catch (Exception ex)
++        {
++            logger.LogWarning(ex, "[GetComicInfo] Could not read an embedded ComicInfo.xml from {FilePath}", filePath);
++            return null;
++        }
++    }
++
+     private void ApplyIdentifiers(EpubBookRef epubBook, ComicInfo info, string filePath)
+     {
+         var identifiers = epubBook.Schema.Package.Metadata.Identifiers;
+diff --git a/Kavita.Services/Helpers/EpubComicInfoReader.cs b/Kavita.Services/Helpers/EpubComicInfoReader.cs
+new file mode 100644
+index 000000000..93029c033
+--- /dev/null
++++ b/Kavita.Services/Helpers/EpubComicInfoReader.cs
+@@ -0,0 +1,77 @@
++using System;
++using System.IO;
++using System.IO.Compression;
++using System.Linq;
++using System.Reflection;
++using System.Xml.Linq;
++using System.Xml.Serialization;
++using Kavita.Models.Metadata;
++using Kavita.Services.Extensions;
++
++namespace Kavita.Services.Helpers;
++
++/// <summary>
++/// Reads a ComicInfo.xml embedded in an EPUB container.
++/// </summary>
++/// <remarks>
++/// An EPUB's own OPF has no way to express Tags, Imprint, AgeRating, Characters and several
++/// other ComicInfo fields, so a mixed library of archives and EPUBs cannot be browsed by them.
++/// </remarks>
++public static class EpubComicInfoReader
++{
++    private const string ComicInfoFilename = "ComicInfo.xml";
++
++    /// <summary>
++    /// Returns the ComicInfo stored inside the EPUB, or null when the container has none.
++    /// </summary>
++    public static ComicInfo? Read(string filePath)
++    {
++        using var archive = ZipFile.OpenRead(filePath);
++        var entry = archive.Entries.FirstOrDefault(e =>
++            string.Equals(Path.GetFileName(e.FullName), ComicInfoFilename, StringComparison.OrdinalIgnoreCase));
++        if (entry == null) return null;
++
++        using var stream = entry.Open();
++        var document = XDocument.Load(stream);
++        document.Descendants()
++            .Where(e => e.IsEmpty || string.IsNullOrWhiteSpace(e.Value))
++            .Remove();
++
++        using var reader = document.Root?.CreateReader();
++        if (reader == null) return null;
++
++        var serializer = new XmlSerializer(typeof(ComicInfo));
++        var info = (ComicInfo?) serializer.Deserialize(reader);
++        info?.CleanComicInfo();
++
++        return info;
++    }
++
++    /// <summary>
++    /// Copies every value the embedded ComicInfo actually sets over the one built from the OPF.
++    /// Fields it leaves empty keep whatever the OPF supplied.
++    /// </summary>
++    public static void ApplyOver(this ComicInfo? embedded, ComicInfo target)
++    {
++        if (embedded == null) return;
++
++        foreach (var property in typeof(ComicInfo).GetProperties(BindingFlags.Public | BindingFlags.Instance))
++        {
++            if (!property.CanRead || !property.CanWrite) continue;
++
++            var value = property.GetValue(embedded);
++            if (IsUnset(value)) continue;
++
++            property.SetValue(target, value);
++        }
++    }
++
++    private static bool IsUnset(object? value) => value switch
++    {
++        null => true,
++        string text => string.IsNullOrWhiteSpace(text),
++        int number => number == 0,
++        float number => number == 0f,
++        _ => false
++    };
++}
